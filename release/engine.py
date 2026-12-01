@@ -53,36 +53,36 @@ from pathlib import Path
 from merge_queue import gitops
 
 from .db import ReleaseDb, now
+from .errors import ReleaseError
+from .packages import PackageStore, normalize_digest, require_full_commit
 
 ACTIVE_STATES = ("pending", "running")
 TERMINAL_STATES = ("succeeded", "failed", "cancelled")
 # Task states that mean "this instance was told to switch (or is about to be)".
-SWITCH_GIVEN_STATES = ("pending", "switched", "healthy", "unhealthy")
-
-
-class ReleaseError(Exception):
-    def __init__(self, status: int, code: str, message: str):
-        self.status = status
-        self.code = code
-        self.message = message
-        super().__init__(message)
-
-    def body(self) -> dict:
-        return {"error": {"code": self.code, "message": self.message}}
+SWITCH_GIVEN_STATES = ("pending", "switched", "healthy", "unhealthy", "failed")
+# Package states a release may be started from.  'missing' is accepted: the
+# bytes are gone but the digest is known and can be restored; the batch then
+# fails cleanly when an instance cannot obtain them.
+STARTABLE_PACKAGE_STATES = ("active", "missing")
 
 
 def canonical_content(environment: str, candidate: str,
-                      batches: list[list[str]]) -> bytes:
+                      batches: list[list[str]],
+                      *, mode: str = "commit", digest: str | None = None) -> bytes:
     """Deterministic byte representation used for idempotency comparison."""
-    return json.dumps(
-        {"environment": environment, "candidate": candidate,
-         "batches": [list(b) for b in batches]},
-        sort_keys=True, separators=(",", ":"),
-    ).encode()
+    body = {"environment": environment, "candidate": candidate,
+            "batches": [list(b) for b in batches]}
+    if digest is not None:
+        body["digest"] = digest
+        body["mode"] = mode
+    return json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
 
 
-def content_hash(environment: str, candidate: str, batches: list[list[str]]) -> str:
-    return hashlib.sha256(canonical_content(environment, candidate, batches)).hexdigest()
+def content_hash(environment: str, candidate: str, batches: list[list[str]],
+                 *, mode: str = "commit", digest: str | None = None) -> str:
+    return hashlib.sha256(
+        canonical_content(environment, candidate, batches,
+                          mode=mode, digest=digest)).hexdigest()
 
 
 class ReleaseEngine:
@@ -112,6 +112,17 @@ class ReleaseEngine:
         self._mq_conn: sqlite3.Connection | None = None
         self.heartbeat_timeout = heartbeat_timeout
         self._pumping = False
+        # Optional throttle between streamed download chunks (seconds).  Set
+        # by tests/demos to observe a fetch while it is still in progress.
+        self.package_stream_delay = 0.0
+        # Package custody lives under the service state directory so it is
+        # independent of the (Git-less) instance hosts.
+        self.package_root = os.path.join(self.state_dir, "packages")
+        self.packages = PackageStore(
+            self.db, self.package_root, repo=self.repo,
+            lease_timeout=max(heartbeat_timeout * 100.0,
+                              float(os.environ.get("RL_PACKAGE_LEASE_TIMEOUT",
+                                                   "600"))))
 
     # ---------------------------------------------------------------- locking
     def locked(self):
@@ -195,6 +206,56 @@ class ReleaseEngine:
     # ------------------------------------------------------------- environments
     def provision_environment(self, name: str, instances: list[str],
                               stable_version: str) -> dict:
+        """Create a legacy (commit-versioned) environment."""
+        return self._provision(name, instances, mode="commit",
+                               stable_version=stable_version)
+
+    def provision_package_environment(self, name: str, instances: list[str], *,
+                                      initial_package: dict) -> dict:
+        """Create an environment whose instances fetch release packages.
+
+        ``initial_package`` names the initial stable package as
+        ``{"digest": <sha256>, "commit": <full 40-hex>}``; the package must
+        already have been registered (streamed in via ``PUT /packages``) and
+        be complete.  Nothing here ever holds package bytes: registration is
+        the only path that accepts bytes, and it streams.
+        """
+        digest, commit = self._resolve_package_spec(initial_package)
+        row = self._lookup_package_identity(digest, commit)
+        if row["state"] not in STARTABLE_PACKAGE_STATES:
+            raise ReleaseError(
+                409, "package_not_available",
+                f"initial stable package {digest} is {row['state']}; register"
+                " it before creating the environment")
+        return self._provision(name, instances, mode="package",
+                               stable_version=commit, package=(digest, commit))
+
+    def _resolve_package_spec(self, spec: dict) -> tuple[str, str]:
+        if not isinstance(spec, dict):
+            raise ReleaseError(400, "bad_initial_package",
+                               "initial_package must be an object")
+        digest = normalize_digest(spec.get("digest"))
+        commit = require_full_commit(spec.get("commit"))
+        return digest, commit
+
+    def _lookup_package_identity(self, digest: str, commit: str) -> dict:
+        """Validate that a package digest is bound to the given commit."""
+        row = self.packages._row(digest)
+        if row is None:
+            raise ReleaseError(404, "package_not_found",
+                               f"no package has digest {digest}; register it"
+                               " first")
+        if row["commit_sha"] != commit:
+            raise ReleaseError(
+                409, "package_commit_mismatch",
+                f"package {digest} belongs to commit {row['commit_sha']}, not"
+                f" {commit}")
+        return {"digest": digest, "commit": commit,
+                "state": row["state"], "size": int(row["size"])}
+
+    def _provision(self, name: str, instances: list[str], *, mode: str,
+                   stable_version: str,
+                   package: tuple[str, str] | None = None) -> dict:
         with self.locked():
             existing = self.db.one(
                 "SELECT * FROM environments WHERE name=?", (name,))
@@ -207,6 +268,20 @@ class ReleaseEngine:
             if len(set(instances)) != len(instances):
                 raise ReleaseError(400, "duplicate_instances",
                                    "instance ids must be unique")
+            if mode == "package":
+                digest, commit = package
+                row = self.packages._row(digest)
+                if row is None or row["commit_sha"] != commit:
+                    raise ReleaseError(
+                        404, "package_not_found",
+                        f"initial stable package {digest} is not registered"
+                        f" for commit {commit}")
+                if row["state"] not in STARTABLE_PACKAGE_STATES:
+                    raise ReleaseError(
+                        409, "package_not_available",
+                        f"initial stable package {digest} is {row['state']};"
+                        " a complete package is required to create an"
+                        " environment")
             ts = now()
             root = os.path.join(self.instances_root, name)
             os.makedirs(root, exist_ok=True)
@@ -215,11 +290,13 @@ class ReleaseEngine:
                 os.makedirs(os.path.join(root, inst, "reports"), exist_ok=True)
                 current = os.path.join(root, inst, "current.json")
                 if not os.path.exists(current):
+                    bootstrap = {"version": stable_version, "epoch": 0,
+                                 "token": None, "kind": None}
+                    if mode == "package":
+                        bootstrap["digest"] = package[0]
                     with open(current + ".bootstrap", "w",
                               encoding="utf-8") as fh:
-                        json.dump({"version": stable_version, "epoch": 0,
-                                   "token": None, "kind": None},
-                                  fh, sort_keys=True)
+                        json.dump(bootstrap, fh, sort_keys=True)
                     os.replace(current + ".bootstrap", current)
             with self.db.tx() as c:
                 c.execute(
@@ -227,9 +304,123 @@ class ReleaseEngine:
                     " root_dir, created_at, updated_at) VALUES (?,?,?,?,?,?)",
                     (name, stable_version, json.dumps(list(instances)), root, ts, ts),
                 )
+                if mode == "package":
+                    c.execute(
+                        "INSERT INTO environment_packages(environment,"
+                        " stable_digest, stable_commit, release_mode, created_at,"
+                        " updated_at) VALUES (?,?,?,?,?,?)",
+                        (name, package[0], package[1], "package", ts, ts))
+                    for inst in instances:
+                        c.execute(
+                            "INSERT INTO instance_versions(environment, instance,"
+                            " version, digest, release_id, epoch, confirmed_at)"
+                            " VALUES (?,?,?,?,NULL,0,?)",
+                            (name, inst, stable_version, package[0], ts))
             self.event("environment_created", environment=name,
-                       instances=list(instances), stable_version=stable_version)
+                       instances=list(instances), stable_version=stable_version,
+                       mode=mode,
+                       **({"initial_package": package[0]} if package else {}))
             return self.environment(name)
+
+    # ---------------------------------------------------------- package custody
+    def begin_package_upload(self, *, commit: str, digest: str) -> dict:
+        with self.locked():
+            return self.packages.begin_upload(commit, digest)
+
+    def append_package_upload(self, handle: dict, chunk: bytes) -> None:
+        """Append one body chunk.  Claimed-byte accounting is durable."""
+        with self.locked():
+            self.packages.append(handle, chunk)
+
+    def finish_package_upload(self, handle: dict) -> dict:
+        with self.locked():
+            return self.packages.finish_upload(handle)
+
+    def abort_package_upload(self, handle: dict) -> None:
+        with self.locked():
+            self.packages.abort(handle)
+
+    def register_package_stream(self, *, commit: str, digest: str,
+                                stream, length: int | None = None) -> dict:
+        """Register a package from a byte stream (never buffered whole).
+
+        The commit must be a full id existing in the repository; the received
+        bytes must hash to ``digest``.  Repeating an identical registration is
+        idempotent; after reclaim or loss the same digest can be restored.
+        """
+        handle = None
+        with self.locked():
+            handle = self.packages.begin_upload(commit, digest)
+        try:
+            received = 0
+            while True:
+                chunk = stream.read(64 * 1024)
+                if not chunk:
+                    break
+                received += len(chunk)
+                self.packages.append(handle, chunk)
+            with self.locked():
+                if length is not None and received != length:
+                    self.packages.abort(handle)
+                    handle = None
+                    raise ReleaseError(
+                        400, "length_mismatch",
+                        f"received {received} bytes but Content-Length said"
+                        f" {length}")
+                return self.packages.finish_upload(handle)
+        except BaseException:
+            if handle is not None:
+                with self.locked():
+                    self.packages.abort(handle)
+            raise
+
+    def register_package_bytes(self, *, commit: str, digest: str, stream,
+                               length: int | None = None) -> dict:
+        """Convenience wrapper; still streams from ``stream``."""
+        with self.locked():
+            return self.register_package_stream(
+                commit=commit, digest=digest, stream=stream, length=length)
+
+    def fetch_package(self, digest: str) -> dict:
+        """Open a verified package for streaming.
+
+        The returned lease keeps reclaim away for the duration of the
+        transfer; the caller must pass it to :meth:`end_fetch_package`.
+        """
+        with self.locked():
+            self.packages.prune_leases()
+            lease, info = self.packages.begin_fetch(digest)
+            # Re-verify under the same lock at the moment of answering: the
+            # bytes we announce are exactly what the caller will stream.
+            try:
+                fh = open(info["path"], "rb")
+            except OSError:
+                self.packages.end_fetch(lease)
+                with self.db.tx() as c:
+                    c.execute("UPDATE packages SET state='missing', updated_at=?"
+                              " WHERE digest=?", (now(), digest))
+                raise ReleaseError(409, "package_missing",
+                                   f"package {digest} bytes could not be opened")
+            return {"lease_id": lease, "file": fh, "digest": info["digest"],
+                    "commit": info["commit"], "size": info["size"]}
+
+    def end_fetch_package(self, lease_id: str) -> None:
+        with self.locked():
+            self.packages.end_fetch(lease_id)
+
+    def reclaim_package(self, digest: str) -> dict:
+        with self.locked():
+            return self.packages.reclaim(digest)
+
+    def package(self, digest: str) -> dict:
+        with self.locked():
+            self.pump()
+            return self.packages.public(digest)
+
+    def packages_list(self) -> list[dict]:
+        with self.locked():
+            self.pump()
+            return self.packages.list_public()
 
     def _load_environment(self, name: str):
         row = self.db.one("SELECT * FROM environments WHERE name=?", (name,))
@@ -256,24 +447,53 @@ class ReleaseEngine:
         active = self.db.one(
             "SELECT id, state FROM releases WHERE environment=?"
             " AND state IN ('pending','running') ORDER BY id", (row["name"],))
-        return {
+        pkg = self.db.one(
+            "SELECT * FROM environment_packages WHERE environment=?",
+            (row["name"],))
+        out = {
             "name": row["name"],
             "stable_version": row["stable_version"],
             "instances": instances,
             "active_release_id": active["id"] if active else None,
+            "mode": pkg["release_mode"] if pkg else "commit",
         }
+        if pkg is not None:
+            out["stable_package"] = {
+                "digest": pkg["stable_digest"],
+                "commit": pkg["stable_commit"],
+                "available": self.packages.is_available(pkg["stable_digest"]),
+            }
+        return out
 
     # ------------------------------------------------------------- releases
-    def start_release(self, *, environment: str, commit: str,
-                      batches: list[list[str]], request_key: str) -> dict:
+    def start_release(self, *, environment: str, commit: str | None = None,
+                      batches: list[list[str]], request_key: str,
+                      digest: str | None = None) -> dict:
+        """Start a batched release.
+
+        Legacy environments (no package mode) take ``commit`` only.  Package
+        environments must name the candidate package by ``digest``; it must
+        have been registered (streamed in) beforehand.  Batch validation,
+        request-key idempotency and existing release eligibility all still
+        apply.
+        """
         if not isinstance(request_key, str) or not request_key.strip():
             raise ReleaseError(400, "bad_request_key",
                                "request_key must be a non-empty string")
         if not isinstance(batches, list) or not batches:
             raise ReleaseError(400, "bad_batches",
                                "batches must be a non-empty ordered list")
+        spec_digest = normalize_digest(digest) if digest is not None else None
         with self.locked():
             env = self._load_environment(environment)
+            pkg_env = self.db.one(
+                "SELECT * FROM environment_packages WHERE environment=?",
+                (environment,))
+            if pkg_env is not None and spec_digest is None:
+                raise ReleaseError(
+                    400, "candidate_package_required",
+                    f"environment {environment!r} is in package mode and needs"
+                    " a candidate package; register one and name its digest")
             fixed_instances = set(json.loads(env["instances_json"]))
             norm_batches: list[list[str]] = []
             seen: set[str] = set()
@@ -305,12 +525,19 @@ class ReleaseEngine:
                     f" missing={missing} extra={extra}")
 
             # Idempotency first: the same key always resolves the same way,
-            # regardless of any other validation outcome.
+            # regardless of any other validation outcome.  A request that
+            # names no digest hashes exactly as the legacy request shape, so
+            # retrying an old key still resolves.
             existing = self.db.one(
                 "SELECT * FROM releases WHERE request_key=?", (request_key,))
-            digest = content_hash(environment, commit, norm_batches)
+            if spec_digest is None:
+                digest_hash = content_hash(environment, commit, norm_batches)
+            else:
+                digest_hash = content_hash(
+                    environment, commit or "", norm_batches,
+                    mode="package", digest=spec_digest)
             if existing is not None:
-                if existing["content_hash"] != digest:
+                if existing["content_hash"] != digest_hash:
                     raise ReleaseError(
                         409, "request_key_conflict",
                         f"request_key {request_key!r} was already used with"
@@ -326,6 +553,13 @@ class ReleaseEngine:
                     f"environment {environment!r} already has release"
                     f" {active['id']} in progress")
 
+            if pkg_env is not None:
+                return self._start_package_release(
+                    env, pkg_env, environment=environment, commit=commit,
+                    spec_digest=spec_digest,
+                    norm_batches=norm_batches, request_key=request_key,
+                    digest_hash=digest_hash)
+
             candidate = self._verify_candidate(commit)
             baseline = env["stable_version"]
             ts = now()
@@ -335,7 +569,7 @@ class ReleaseEngine:
                     " environment, candidate, baseline, batches_json, state,"
                     " current_batch, created_at, updated_at)"
                     " VALUES (?,?,?,?,?,?,?, 'pending', 0, ?, ?)",
-                    (request_key, digest,
+                    (request_key, digest_hash,
                      json.dumps({"environment": environment, "candidate": candidate,
                                  "batches": norm_batches}),
                      environment, candidate, baseline,
@@ -347,6 +581,71 @@ class ReleaseEngine:
                        batches=norm_batches, request_key=request_key)
             self.pump()
             return self.release(rid)
+
+    def _start_package_release(self, env, pkg_env, *, environment, commit,
+                               spec_digest, norm_batches,
+                               request_key, digest_hash) -> dict:
+        """Package-mode release: fixed candidate package + fixed stable package.
+
+        The candidate commit still has to pass the existing eligibility check
+        (merge-queue confirmed and on the target branch).  The candidate bytes
+        must be complete now; the rollback target is the environment's stable
+        package (which must also be complete to be able to roll back).
+        """
+        commit_for_check = commit
+        if not commit_for_check:
+            # The package's permanent binding names its commit.
+            bound = self.packages._row(spec_digest)
+            if bound is not None:
+                commit_for_check = bound["commit_sha"]
+        if not commit_for_check:
+            raise ReleaseError(400, "candidate_commit_required",
+                               "a package release needs the full candidate commit")
+        oid = self._verify_candidate(commit_for_check)
+        self._lookup_package_identity(spec_digest, oid)
+
+        cand = self.packages._row(spec_digest)
+        if cand["commit_sha"] != oid:
+            raise ReleaseError(
+                409, "package_commit_mismatch",
+                f"candidate package {spec_digest} belongs to commit"
+                f" {cand['commit_sha']}, not {oid}")
+        if cand["state"] not in STARTABLE_PACKAGE_STATES:
+            raise ReleaseError(
+                409, "candidate_package_unavailable",
+                f"candidate package {spec_digest} is {cand['state']}; upload"
+                " it before starting a release")
+        base_digest = pkg_env["stable_digest"]
+        base_commit = pkg_env["stable_commit"]
+        base = self.packages._row(base_digest)
+        if base is None or base["state"] not in STARTABLE_PACKAGE_STATES:
+            raise ReleaseError(
+                409, "baseline_package_unavailable",
+                f"stable package {base_digest} of environment"
+                f" {environment!r} is missing; it is the rollback target,"
+                " so re-register it before releasing")
+        ts = now()
+        batch_tag = json.dumps({"environment": environment, "candidate": oid,
+                                "digest": spec_digest,
+                                "batches": norm_batches})
+        with self.db.tx() as c:
+            cur = c.execute(
+                "INSERT INTO releases(request_key, content_hash, content_json,"
+                " environment, candidate, baseline, batches_json, state,"
+                " current_batch, mode, candidate_digest, baseline_digest,"
+                " created_at, updated_at)"
+                " VALUES (?,?,?,?,?,?,?, 'pending', 0, 'package', ?, ?, ?, ?)",
+                (request_key, digest_hash, batch_tag, environment, oid,
+                 base_commit, json.dumps(norm_batches), spec_digest, base_digest,
+                 ts, ts),
+            )
+            rid = cur.lastrowid
+        self.event("release_created", release_id=rid, environment=environment,
+                   candidate=oid, baseline=base_commit, mode="package",
+                   candidate_digest=spec_digest, baseline_digest=base_digest,
+                   batches=norm_batches, request_key=request_key)
+        self.pump()
+        return self.release(rid)
 
     def cancel_release(self, release_id: int) -> dict:
         with self.locked():
@@ -394,6 +693,8 @@ class ReleaseEngine:
             "target": task["target"],
             "issued_at": now(),
         }
+        if "target_digest" in task.keys() and task["target_digest"]:
+            cmd["target_digest"] = task["target_digest"]
         path = os.path.join(
             d, "commands",
             f"{int(task['epoch']):08d}-{task['kind']}-{task['token']}.json")
@@ -405,17 +706,18 @@ class ReleaseEngine:
         os.replace(tmp, path)
 
     def _create_task(self, release_id: int, environment: str, instance: str,
-                     kind: str, target: str, batch_index: int | None) -> str:
+                     kind: str, target: str, batch_index: int | None,
+                     target_digest: str | None = None) -> str:
         epoch = self._next_epoch(environment, instance)
         token = f"r{release_id}-{environment}-{instance}-e{epoch}-{kind}"
         ts = now()
         with self.db.tx() as c:
             c.execute(
                 "INSERT INTO instance_tasks(release_id, environment, instance,"
-                " epoch, kind, target, batch_index, token, state, created_at,"
-                " updated_at) VALUES (?,?,?,?,?,?,?,?, 'pending', ?, ?)",
+                " epoch, kind, target, target_digest, batch_index, token, state,"
+                " created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?, 'pending', ?, ?)",
                 (release_id, environment, instance, epoch, kind, target,
-                 batch_index, token, ts, ts),
+                 target_digest, batch_index, token, ts, ts),
             )
         row = self.db.one("SELECT * FROM instance_tasks WHERE token=?", (token,))
         # Durable task first, mailbox command second.  On crash between the two,
@@ -423,7 +725,8 @@ class ReleaseEngine:
         self._write_command(row)
         self.event("command_issued", release_id=release_id, token=token,
                    environment=environment, instance=instance, epoch=epoch,
-                   task_kind=kind, target=target, batch=batch_index)
+                   task_kind=kind, target=target, target_digest=target_digest,
+                   batch=batch_index)
         return token
 
     def _ingest_reports(self) -> int:
@@ -443,13 +746,16 @@ class ReleaseEngine:
             with self.db.tx() as c:
                 cur = c.execute(
                     "INSERT OR IGNORE INTO reports(token, release_id, environment,"
-                    " instance, epoch, kind, target, phase, ok, detail, version,"
-                    " received_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    " instance, epoch, kind, target, target_digest, phase, ok,"
+                    " detail, version, digest, received_at)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (payload["token"], payload.get("release_id"),
                      payload["environment"], payload["instance"],
                      int(payload["epoch"]), payload["kind"], payload["target"],
-                     payload["phase"], 1 if payload["ok"] else 0,
-                     payload.get("detail"), payload.get("version"), now()),
+                     payload.get("target_digest"), payload["phase"],
+                     1 if payload["ok"] else 0,
+                     payload.get("detail"), payload.get("version"),
+                     payload.get("digest"), now()),
                 )
                 if cur.rowcount:
                     ingested += 1
@@ -487,6 +793,7 @@ class ReleaseEngine:
         ok = bool(rep["ok"])
         version = rep["version"]
         detail = rep["detail"]
+        task_digest = task["target_digest"] if "target_digest" in task.keys() else None
         if phase == "stale":
             # The agent refused a late command.  Record it; it must not be
             # counted as a switch/restore confirmation, and it must never
@@ -496,6 +803,17 @@ class ReleaseEngine:
             self.event("stale_command_refused", release_id=task["release_id"],
                        token=rep["token"], instance=task["instance"],
                        detail=detail, task_state=task["state"])
+            return
+        if phase == "failed" and task["state"] == "pending":
+            # The instance could not obtain/verify the package for this
+            # switch (or restore).  The task is failed, not confirmed; the
+            # release engine turns a failed candidate fetch into a clean
+            # rollback of everything already switched.
+            self._set_task(task["id"], "failed", detail=detail)
+            self.event("package_task_failed", release_id=task["release_id"],
+                       token=rep["token"], instance=task["instance"],
+                       task_kind=task["kind"], target_digest=task_digest,
+                       detail=detail)
             return
         if task["kind"] == "switch":
             if phase == "switched" and task["state"] == "pending":
@@ -543,17 +861,24 @@ class ReleaseEngine:
                 "UPDATE instance_tasks SET state=?, detail=?, updated_at=?"
                 " WHERE id=?", (state, detail, now(), task_id))
 
-    def _confirm_version(self, task, version: str | None) -> None:
+    def _confirm_version(self, task, version: str | None,
+                         digest: str | None = None) -> None:
         if not version:
             return
+        task_digest = None
+        if "target_digest" in task.keys():
+            task_digest = task["target_digest"]
         with self.db.tx() as c:
             c.execute(
                 "INSERT INTO instance_versions(environment, instance, version,"
-                " release_id, epoch, confirmed_at) VALUES (?,?,?,?,?,?)"
+                " digest, release_id, epoch, confirmed_at)"
+                " VALUES (?,?,?,?,?,?,?)"
                 " ON CONFLICT(environment, instance) DO UPDATE SET"
-                " version=excluded.version, release_id=excluded.release_id,"
-                " epoch=excluded.epoch, confirmed_at=excluded.confirmed_at",
+                " version=excluded.version, digest=excluded.digest,"
+                " release_id=excluded.release_id, epoch=excluded.epoch,"
+                " confirmed_at=excluded.confirmed_at",
                 (task["environment"], task["instance"], version,
+                 digest if digest is not None else task_digest,
                  task["release_id"], task["epoch"], now()),
             )
 
@@ -575,6 +900,7 @@ class ReleaseEngine:
                 # Re-issue commands that never reached their mailboxes (crash
                 # between the durable task insert and the command write).
                 self._repair_missing_commands()
+                changed += self._retry_blocked_restores()
                 for r in self.db.all(
                     "SELECT * FROM releases WHERE state IN ('pending','running')"
                     " ORDER BY id"
@@ -617,6 +943,14 @@ class ReleaseEngine:
             "SELECT * FROM instance_tasks WHERE release_id=? AND kind='switch'"
             " AND batch_index=? ORDER BY id", (r["id"], idx))
         states = [t["state"] for t in tasks]
+        if any(s == "failed" for s in states):
+            bad = next(t for t in tasks if t["state"] == "failed")
+            changed += self._begin_rollback(
+                r, "failed",
+                f"instance {bad['instance']} could not obtain its candidate"
+                f" package: {bad['detail']}",
+                failure_kind="package_unavailable")
+            return changed
         if any(s == "unhealthy" for s in states):
             bad = next(t for t in tasks if t["state"] == "unhealthy")
             changed += self._begin_rollback(
@@ -649,11 +983,14 @@ class ReleaseEngine:
                 " AND kind='switch'", (r["id"], inst))
             if exists is None:
                 self._create_task(r["id"], r["environment"], inst, "switch",
-                                  r["candidate"], index)
+                                  r["candidate"], index,
+                                  r["candidate_digest"]
+                                  if "candidate_digest" in r.keys() else None)
                 issued += 1
         return issued
 
-    def _begin_rollback(self, r, terminal_state: str, reason: str) -> int:
+    def _begin_rollback(self, r, terminal_state: str, reason: str,
+                        *, failure_kind: str | None = None) -> int:
         """Stop opening new batches and restore every instance given a switch.
 
         Includes instances whose switch command was issued but whose report has
@@ -671,33 +1008,69 @@ class ReleaseEngine:
                 " AND kind='restore'", (r["id"], t["instance"]))
             if already is None:
                 self._create_task(r["id"], r["environment"], t["instance"],
-                                  "restore", r["baseline"], None)
+                                  "restore", r["baseline"], None,
+                                  r["baseline_digest"]
+                                  if "baseline_digest" in r.keys() else None)
                 issued += 1
         self.event("rollback_started", release_id=r["id"], reason=reason,
                    terminal_state=terminal_state,
                    instances=[t["instance"] for t in switches])
         if not switches or self._rollback_complete(r):
-            self._finish_rollback(r, terminal_state, reason)
+            self._finish_rollback(r, terminal_state, reason, failure_kind)
         return issued
+
+    def _retry_blocked_restores(self) -> int:
+        """Re-issue restore commands whose rollback target package was
+        unavailable.  The release stays in ``rolling-back`` meanwhile: a
+        superseded task never counts as a confirmed restore, and the fresh
+        task keeps the release open until it really is restored."""
+        retried = 0
+        for task in self.db.all(
+            "SELECT t.*, r.state AS release_state FROM instance_tasks t"
+            " JOIN releases r ON r.id = t.release_id"
+            " WHERE t.kind='restore' AND t.state='failed'"
+            " AND r.state IN ('pending','running') ORDER BY t.id"):
+            digest = task["target_digest"] if "target_digest" in task.keys() else None
+            if not digest or not self.packages.is_available(digest):
+                continue
+            self._set_task(task["id"], "superseded",
+                           detail="package restored; a new restore command was"
+                                  " issued")
+            self._create_task(task["release_id"], task["environment"],
+                              task["instance"], "restore", task["target"],
+                              None, digest)
+            self.event("restore_reissued", release_id=task["release_id"],
+                       instance=task["instance"], target_digest=digest,
+                       reason="rollback_package_available_again")
+            retried += 1
+        return retried
 
     def _rollback_complete(self, r) -> bool:
         row = self.db.one(
             "SELECT COUNT(*) n FROM instance_tasks WHERE release_id=?"
-            " AND kind='restore' AND state <> 'restored'", (r["id"],))
+            " AND kind='restore' AND state NOT IN ('restored','superseded')",
+            (r["id"],))
         return int(row["n"]) == 0
 
-    def _finish_rollback(self, r, terminal_state: str, reason: str) -> None:
+    def _finish_rollback(self, r, terminal_state: str, reason: str,
+                         failure_kind: str | None = None) -> None:
+        kind = failure_kind or ("unhealthy" if terminal_state == "failed"
+                                else "cancelled")
         with self.db.tx() as c:
             c.execute(
                 "UPDATE releases SET state=?, failure_kind=?, detail=?,"
                 " updated_at=? WHERE id=? AND state IN ('pending','running')",
-                (terminal_state, "unhealthy" if terminal_state == "failed"
-                 else "cancelled", reason, now(), r["id"]),
+                (terminal_state, kind, reason, now(), r["id"]),
             )
         self.event("release_ended", release_id=r["id"], state=terminal_state,
-                   reason=reason, stable_unchanged=r["baseline"])
+                   reason=reason, stable_unchanged=r["baseline"],
+                   stable_package_unchanged=r["baseline_digest"]
+                   if "baseline_digest" in r.keys() else None)
 
     def _finish_success(self, r) -> None:
+        pkg = self.db.one(
+            "SELECT * FROM environment_packages WHERE environment=?",
+            (r["environment"],))
         with self.db.tx() as c:
             c.execute(
                 "UPDATE releases SET state='succeeded', failure_kind=NULL,"
@@ -705,8 +1078,19 @@ class ReleaseEngine:
             c.execute(
                 "UPDATE environments SET stable_version=?, updated_at=?"
                 " WHERE name=?", (r["candidate"], now(), r["environment"]))
+            if pkg is not None and "candidate_digest" in r.keys() \
+                    and r["candidate_digest"]:
+                # The environment now holds the new stable package; the old
+                # stable package stops being held by this environment.
+                c.execute(
+                    "UPDATE environment_packages SET stable_digest=?,"
+                    " stable_commit=?, updated_at=? WHERE environment=?",
+                    (r["candidate_digest"], r["candidate"], now(),
+                     r["environment"]))
         self.event("release_ended", release_id=r["id"], state="succeeded",
-                   new_stable=r["candidate"])
+                   new_stable=r["candidate"],
+                   new_stable_package=r["candidate_digest"]
+                   if "candidate_digest" in r.keys() else None)
 
     # ------------------------------------------------------------- queries
     def release(self, release_id: int) -> dict:
@@ -758,18 +1142,18 @@ class ReleaseEngine:
                         awaiting_health.append(inst)
             batch_views.append({"batch": index, "instances": statuses})
         for t in tasks:
-            if t["kind"] == "restore" and t["state"] != "restored":
+            if t["kind"] == "restore" and t["state"] not in ("restored", "superseded"):
                 awaiting_restore.append(t["instance"])
         phase = None
         if r["state"] == "running":
             if awaiting_restore or bool(r["cancel_requested"]) or \
-                    any(t["state"] == "unhealthy" for t in tasks):
+                    any(t["state"] in ("unhealthy", "failed") for t in tasks):
                 phase = "rolling-back"
             else:
                 phase = f"batch-{r['current_batch']}"
         elif r["state"] == "pending":
             phase = "starting"
-        return {
+        view = {
             "release_id": r["id"],
             "request_key": r["request_key"],
             "environment": r["environment"],
@@ -789,37 +1173,58 @@ class ReleaseEngine:
             "created_at": r["created_at"],
             "updated_at": r["updated_at"],
         }
+        if "mode" in r.keys():
+            view["mode"] = r["mode"]
+            view["candidate_digest"] = r["candidate_digest"]
+            view["baseline_digest"] = r["baseline_digest"]
+        return view
 
     def instance_versions(self, environment: str) -> dict:
         with self.locked():
             self.pump()
             env = self._load_environment(environment)
+            pkg = self.db.one(
+                "SELECT * FROM environment_packages WHERE environment=?",
+                (environment,))
             out = []
             for inst in json.loads(env["instances_json"]):
                 row = self.db.one(
                     "SELECT * FROM instance_versions WHERE environment=?"
                     " AND instance=?", (environment, inst))
-                observed = self._observed_version(environment, inst)
+                observed = self._observe(environment, inst)
                 out.append({
                     "instance": inst,
                     "confirmed_version": row["version"] if row else env["stable_version"],
+                    "confirmed_digest": (row["digest"] if row and "digest" in
+                                         row.keys() and row["digest"]
+                                         else (pkg["stable_digest"] if pkg else None)),
                     "confirmed_at": row["confirmed_at"] if row else None,
-                    "observed_version": observed,
+                    "observed_version": observed.get("version"),
+                    "observed_digest": observed.get("digest"),
                     "reachable": self._reachable(environment, inst),
                 })
             return {"environment": environment,
-                    "stable_version": env["stable_version"], "instances": out}
+                    "stable_version": env["stable_version"],
+                    "stable_digest": pkg["stable_digest"] if pkg else None,
+                    "mode": pkg["release_mode"] if pkg else "commit",
+                    "instances": out}
 
     def _observed_version(self, environment: str, instance: str) -> str | None:
+        return self._observe(environment, instance).get("version")
+
+    def _observe(self, environment: str, instance: str) -> dict:
+        """What the instance says about itself, read from its own state file."""
         path = os.path.join(self._instance_dir(environment, instance),
                             "current.json")
         if not os.path.exists(path):
-            return None
+            return {}
         try:
             with open(path, encoding="utf-8") as fh:
-                return json.load(fh).get("version")
-        except (OSError, json.JSONDecodeError):
-            return None
+                data = json.load(fh)
+            return {"version": data.get("version"), "digest": data.get("digest"),
+                    "epoch": data.get("epoch")}
+        except (OSError, json.JSONDecodeError, AttributeError):
+            return {}
 
     def _reachable(self, environment: str, instance: str) -> bool:
         hb = os.path.join(self._instance_dir(environment, instance),

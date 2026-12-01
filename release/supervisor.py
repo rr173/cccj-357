@@ -23,27 +23,37 @@ AGENT_SCRIPT = str(Path(__file__).resolve().parent / "agent.py")
 
 class InstanceSupervisor:
     def __init__(self, instances_root: str, *, python: str | None = None,
-                 poll_interval: float = 0.05):
+                 poll_interval: float = 0.05, package_url: str | None = None,
+                 fetch_chunk_delay: float = 0.0):
         self.root = os.path.abspath(instances_root)
         os.makedirs(self.root, exist_ok=True)
         self.python = python or sys.executable or "python3"
         self.poll_interval = poll_interval
+        # Base URL the agents use to fetch release packages.  Package-mode
+        # instances have no Git, so they obtain bytes only from the service.
+        self.package_url = package_url or os.environ.get("RL_PACKAGE_URL") or None
+        self.fetch_chunk_delay = fetch_chunk_delay
         self._procs: dict[str, subprocess.Popen] = {}
 
     # ------------------------------------------------------------- layout
     def dir_of(self, environment: str, instance: str) -> str:
         return os.path.join(self.root, environment, instance)
 
-    def provision(self, environment: str, instance: str, stable_version: str) -> str:
+    def provision(self, environment: str, instance: str, stable_version: str,
+                  stable_digest: str | None = None) -> str:
         d = self.dir_of(environment, instance)
         os.makedirs(os.path.join(d, "commands"), exist_ok=True)
         os.makedirs(os.path.join(d, "reports"), exist_ok=True)
+        os.makedirs(os.path.join(d, "packages"), exist_ok=True)
         current = os.path.join(d, "current.json")
         if not os.path.exists(current):
+            bootstrap = {"version": stable_version, "epoch": 0,
+                         "token": None, "kind": None}
+            if stable_digest:
+                bootstrap["digest"] = stable_digest
             tmp = current + ".bootstrap"
             with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump({"version": stable_version, "epoch": 0,
-                           "token": None, "kind": None}, fh, sort_keys=True)
+                json.dump(bootstrap, fh, sort_keys=True)
             os.replace(tmp, current)
         return d
 
@@ -54,9 +64,14 @@ class InstanceSupervisor:
         if existing is not None and existing.poll() is None:
             return existing
         log = open(os.path.join(d, "agent.log"), "a", encoding="utf-8")
+        argv = [self.python, "-I", AGENT_SCRIPT, "--instance-dir", d,
+                "--poll", str(self.poll_interval)]
+        if self.package_url:
+            argv += ["--package-url", self.package_url]
+        if self.fetch_chunk_delay:
+            argv += ["--fetch-chunk-delay", str(self.fetch_chunk_delay)]
         proc = subprocess.Popen(
-            [self.python, "-I", AGENT_SCRIPT, "--instance-dir", d,
-             "--poll", str(self.poll_interval)],
+            argv,
             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
             env={"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
                  "PYTHONPATH": str(Path(__file__).resolve().parent.parent),
