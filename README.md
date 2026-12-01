@@ -125,11 +125,105 @@ merge_queue/
   tester.py      独立测试器进程（受控命令 + 完整树身份回传）
   api.py         FastAPI 应用
   demo_repo.py   临时真实仓库构造器（含预设 test_cmd）
+release/                    分批发布（在合并队列之上）
+  db.py          发布 SQLite 模式（environments, releases, instance_tasks, reports, instance_versions, events）
+  engine.py      发布编排：批次门控、回滚、幂等键、崩溃恢复、查询
+  agent.py       独立服务实例进程（真实切换版本、健康检查、回报、重启读回）
+  supervisor.py  实例进程监管（启动/kill/重启、心跳）
+  api.py         发布 FastAPI 路由（/release/...）
+  harness.py     测试/演示用装配
 tests/
   test_demo.py   冲突、撤回重测、同树复用、外部推进、中断恢复、迟到结果、身份校验等
-  test_api.py    HTTP 层
+  test_api.py    合并队列 HTTP 层
+tests_release/
+  test_engine.py 批次门控、失联+不健康回滚、迟到切换拒绝、幂等键、取消、服务/进程重启恢复等
+  test_api.py    发布 HTTP 层
 examples/
-  demo.py        分场景演示（真实 Git，打印每一步状态）
+  demo.py          合并队列分场景演示（真实 Git，打印每一步状态）
+  release_demo.py  分批发布演示（批次门控 + 失联/不健康恢复）
+```
+
+---
+
+# 分批发布（Rolling Release）
+
+合并队列把代码送进目标分支后，发布人员还要在**少量服务实例上先试跑**，失败时把环境恢复到发布前的版本。`release/` 子系统在合并队列之上实现分批发布，沿用同一技术栈：Python 3.11 · FastAPI · SQLite · 真实 Git CLI；版本切换由**独立本地进程**执行，发布服务本身从不替实例切换版本。
+
+## 核心模型
+
+### 环境与固定版本
+
+- 每个环境有一组**固定实例**和一个**初始稳定版本**（`provision_environment`）。稳定版本只有在一次发布的全部批次通过后才会改变；回滚不会移动它。
+- 每个实例是一个长生命周期的独立 OS 进程（`release/agent.py`），其真实版本落在自己目录的 `current.json` 里——由该进程实际写入，进程重启后读回。
+
+### 发布请求的固定要素
+
+发起发布（`POST /release/releases`）必须指定：环境、合入提交、**按顺序覆盖全部实例且互不重叠**的批次、用于重试的请求键。
+
+- **同一环境同时只允许一次发布**：存在 `pending/running` 发布时，新发布被 `release_in_progress` 拒绝。
+- **请求键幂等**：相同请求键 + 相同内容（环境/提交/批次的规范化哈希）重试，返回原发布；相同键 + 不同内容被 `request_key_conflict` 拒绝。
+- **候选版本校验**：候选必须是本仓库中由合并队列确认已合入（`queue_entries.merge_sha` 命中）的**确切提交**，且发起时仍在目标分支历史中（`git merge-base --is-ancestor`）。否则分别报 `not_queue_merged` / `no_longer_on_target`。
+- 发布一旦开始，**候选版本与发布前稳定版本（baseline）都固定下来**，之后不再随环境变化。
+
+### 批次门控
+
+- 每一批都必须等本批**所有实例**确认已切到候选版本、且通过**本次切换之后**的健康检查，才能开启下一批。
+- 任一实例报告不健康，立即停止开启新批次并进入回滚；尚未轮到的实例始终留在 baseline。
+- 全部批次通过后，候选才成为环境的稳定版本（仅在终态 `succeeded` 时写 `environments.stable_version`）。
+
+### 回滚（失败或取消）
+
+当前批次有实例不健康，或发布尚未完成时被取消：
+
+1. 停止开启新批次；
+2. 对**所有已获准切换的实例**恢复到发布前版本，**包括切换请求已发出却未收到回报的实例**——恢复命令拿到严格更大的单调 epoch，实例要么直接回到 baseline（从未应用切换），要么在切换之后再恢复；
+3. 只有这些实例**都确认恢复**后，发布才结束（`failed` / `cancelled`）；失联期间该实例持续出现在 `awaiting_restore`，发布保持 `running / rolling-back` 不会提前结束。
+
+### 重复、乱序与崩溃恢复
+
+- 实例进程按每实例单调 **epoch** 拒绝旧命令：epoch 不大于已应用值的命令回 `stale` 且绝不执行。因此实例确认恢复后，迟到的旧切换**不能再把它切回候选版本**。
+- 切换与回报可能重复或乱序：回报按 `(token, phase)` 去重；只有 token 命中当前发布的存活任务、且任务处于期望状态时才生效。旧批次/旧发布的回报只入历史，**不能让当前批次过关**。
+- 发布服务或实例进程可能在版本切换生效后、回报前退出：
+  - 实例重启时从 `current.json` 读回真实版本，并对丢失回报的已应用命令**补发**确认；
+  - 发布服务重启后从 SQLite 重新驱动未完成的发布/回滚，并重新收取邮箱里的全部回报；任务已落库而命令文件缺失时会补写命令。
+- 数据库只存事实与意图，实例真实版本以实例自己的状态文件为准。
+
+## 发布 API（前缀 `/release`）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/release/health` | 服务信息 |
+| POST | `/release/environments` | 建环境：`{name, instances[], stable_version}` |
+| GET | `/release/environments` | 环境列表（含当前活跃发布 id） |
+| GET | `/release/environments/{name}` | 单个环境 |
+| GET | `/release/environments/{name}/instances` | 各实例**最近确认版本**、观测版本、可达性 |
+| POST | `/release/releases` | 发起发布 `{environment, commit, batches[][], request_key}` |
+| GET | `/release/releases?environment=` | 发布列表 |
+| GET | `/release/releases/{id}` | 发布结果、各批次/实例状态、等待项 |
+| POST | `/release/releases/{id}/cancel` | 取消（未完成则触发回滚） |
+
+发布详情中的可观测字段：
+
+- `state`：`pending|running|succeeded|failed|cancelled`；`phase`：`starting|batch-N|rolling-back`
+- `awaiting_switch` / `awaiting_health_check` / `awaiting_restore`：仍在等哪些实例完成切换、检查或恢复（仅统计当前批次/存活回滚任务）
+- `batch_status`：逐实例状态（回滚期间显示 `restore:pending|restored`）
+- `candidate` / `baseline`：固定下来的候选与发布前版本
+
+## 本地运行
+
+```bash
+python3 -m pip install -r requirements.txt
+
+# 分批发布端到端演示（真实 Git + 真实实例进程，打印每一步）
+python3 examples/release_demo.py
+
+# 全部测试（合并队列 17 + 分批发布 19）
+python3 -m pytest -q
+
+# 启动发布 API（与合并队列 API 并列，共用同一 Git 仓库与队列数据库）
+RL_REPO=/path/to/repo RL_DB=/path/rl.sqlite3 \
+RL_INSTANCES_ROOT=/path/to/instances MQ_DB=/path/to/repo/.mq.sqlite3 \
+python3 -m uvicorn release.api:app_factory --factory --port 8769
 ```
 
 ## 设计取舍说明
