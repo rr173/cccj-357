@@ -78,11 +78,13 @@ class ReleaseHarness:
                  default_check_delay: float = 0.3, mode: str = "commit",
                  initial_package: dict | None = None,
                  package_url: str | None = None,
-                 fetch_chunk_delay: float = 0.0):
+                 fetch_chunk_delay: float = 0.0,
+                 min_serving: int | None = None):
         self.tmp = Path(tmp_path)
         self.repo = repo
         self.default_check_delay = default_check_delay
         self.mode = mode
+        self.min_serving = min_serving
         self.instances_root = str(self.tmp / "instances")
         self.state_dir = str(self.tmp / "release-state")
         self.db_path = str(self.tmp / "release.sqlite3")
@@ -101,31 +103,24 @@ class ReleaseHarness:
         )
         self.environment = "staging"
         self.http_server = None
+        self.api_server = None
         if package_url is None and mode == "package":
             # Stand up the real release API over loopback HTTP so the
             # independent instance processes can fetch package bytes.
-            from release.api import create_app
-            app = create_app(
-                self.db_path, instances_root=self.instances_root,
-                repo_root=repo.path, branch="main",
-                merge_queue_db=str(self.tmp / "demo" / ".mq.sqlite3"),
-                state_dir=self.state_dir, heartbeat_timeout=1.0)
-            server = PackageHttpServer(app).start()
-            self.http_server = server
-            self.supervisor.package_url = server.package_url
-            self.engine.close()
-            self.engine = app.state.engine
+            self.start_api_server()
         self.stable_digest = None
         if mode == "package":
             initial = self._register_initial(initial_package)
             created = self.engine.provision_package_environment(
-                self.environment, instances, initial_package=initial)
+                self.environment, instances, initial_package=initial,
+                min_serving=min_serving)
             self.stable_version = created["stable_version"]
             self.stable_digest = created["stable_package"]["digest"]
         else:
             self.stable_version = stable_version
             self.engine.provision_environment(
-                self.environment, instances, stable_version)
+                self.environment, instances, stable_version,
+                min_serving=min_serving)
         for inst in instances:
             self.supervisor.provision(
                 self.environment, inst, self.stable_version,
@@ -135,6 +130,31 @@ class ReleaseHarness:
             self.supervisor.start(self.environment, inst)
         self.instances = list(instances)
         self._wait_heartbeats()
+
+    def start_api_server(self, *, port: int | None = None,
+                         stream_delay: float = 0.0) -> PackageHttpServer:
+        """Run the real FastAPI release app over loopback HTTP and rewire the
+        harness to the app-owned engine (which also runs the pump thread)."""
+        from release.api import create_app
+        app = create_app(
+            self.db_path, instances_root=self.instances_root,
+            repo_root=self.repo.path, branch="main",
+            merge_queue_db=str(self.tmp / "demo" / ".mq.sqlite3"),
+            state_dir=self.state_dir, heartbeat_timeout=1.0)
+        server = PackageHttpServer(app, port=port, stream_delay=stream_delay).start()
+        if self.engine is not app.state.engine:
+            self.engine.close()
+            self.engine = app.state.engine
+        self.api_server = server
+        self.http_server = server
+        # Agents started afterwards use the same loopback API for packages.
+        self.supervisor.package_url = server.package_url
+        return server
+
+    @property
+    def gateway_base(self) -> str | None:
+        """Base URL of the unified traffic entry (includes the /release prefix)."""
+        return self.api_server.base_url if self.api_server is not None else None
 
     def _register_initial(self, spec: dict | None) -> dict:
         """Register the initial stable package through the streaming path.
@@ -207,6 +227,96 @@ class ReleaseHarness:
         self.supervisor.start(self.environment, instance)
         self._wait_heartbeats()
 
+    # ------------------------------------------------------------- traffic plane
+    def traffic_view(self) -> dict:
+        return self.engine.traffic_status(self.environment)
+
+    def traffic_instance(self, instance: str) -> dict:
+        return next(i for i in self.traffic_view()["instances"]
+                    if i["instance"] == instance)
+
+    def heartbeat_of(self, instance: str) -> dict:
+        return self.engine._read_heartbeat(self.environment, instance)
+
+    def wait_traffic_state(self, instance: str, state: str, *,
+                           timeout: float = 20.0) -> dict:
+        ok = self.wait_until(
+            lambda: self.traffic_instance(instance)["traffic_state"] == state,
+            timeout=timeout)
+        view = self.traffic_instance(instance)
+        assert ok, (f"instance {instance} never reached traffic state {state};"
+                    f" last={view['traffic_state']} reason={view['reason']}")
+        return view
+
+    def wait_inflight(self, instance: str, count: int = 1, *,
+                      timeout: float = 5.0) -> bool:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            hb = self.heartbeat_of(instance)
+            if int(hb.get("in_flight") or 0) >= count:
+                return True
+            time.sleep(0.02)
+        return False
+
+    def biz_direct_url(self, instance: str, path: str = "/__traffic") -> str:
+        ep = self.engine._biz_endpoint(self.environment, instance)
+        assert ep, f"instance {instance} has no biz endpoint file"
+        return f"http://{ep['host']}:{ep['port']}{path}"
+
+    def invoke_biz(self, *, instance: str | None = None, delay: float = 0.0,
+                    request_id: str | None = None, fail: bool = False,
+                    timeout: float = 30.0):
+        """Call the UNIFIED traffic entry over real HTTP (not the instance
+        port directly); returns the httpx response."""
+        import httpx
+        assert self.gateway_base, "call start_api_server() before invoke_biz"
+        params = {"delay": str(delay)}
+        if instance is not None:
+            params["instance"] = instance
+        if request_id is not None:
+            params["request_id"] = request_id
+        if fail:
+            params["fail"] = "1"
+        return httpx.get(f"{self.gateway_base}/traffic/{self.environment}/biz",
+                         params=params, timeout=timeout)
+
+    def invoke_biz_thread(self, **kwargs):
+        """Run invoke_biz in a background thread; returns (thread, result box)."""
+        import threading as _t
+        box: dict = {}
+
+        def _run():
+            try:
+                box["response"] = self.invoke_biz(**kwargs)
+            except BaseException as exc:  # noqa: BLE001
+                box["error"] = exc
+
+        th = _t.Thread(target=_run, daemon=True)
+        th.start()
+        return th, box
+
+    def kill_all_agents_scoped(self) -> None:
+        """Safety net for tests: SIGKILL every agent process whose command line
+        references this harness instance root."""
+        import subprocess as _sp
+        root = self.instances_root
+        try:
+            out = _sp.run(["pgrep", "-f", "release/agent[.]py"],
+                          capture_output=True, text=True, timeout=5).stdout
+        except Exception:
+            return
+        for pid in out.split():
+            try:
+                cmd = open(f"/proc/{pid}/cmdline", "rb").read().replace(
+                    b"\0", b" ").decode(errors="replace")
+            except OSError:
+                continue
+            if root in cmd:
+                try:
+                    os.kill(int(pid), 9)
+                except OSError:
+                    pass
+
     def observed_version(self, instance: str) -> str | None:
         return self.engine._observed_version(self.environment, instance)
 
@@ -233,8 +343,21 @@ class ReleaseHarness:
         return bool(predicate())
 
     def close(self) -> None:
+        # Stop the API server first: its lifespan stops the pump thread and
+        # closes the app-owned engine (which the harness points at).
+        if getattr(self, "api_server", None) is not None:
+            try:
+                self.api_server.stop()
+            finally:
+                self.api_server = None
+                self.http_server = None
+        # Close whatever engine the harness currently holds (the app engine or
+        # a replacement installed by a restart test); ReleaseDb.close is
+        # idempotent, so the lifespan's own close is safe to repeat.
+        try:
+            self.engine.close()
+        except Exception:
+            pass
         self.supervisor.stop_all()
-        self.engine.close()
-        if getattr(self, "http_server", None) is not None:
-            self.http_server.stop()
-            self.http_server = None
+        # Belt-and-braces: any agent from this root that survived a kill race.
+        self.kill_all_agents_scoped()

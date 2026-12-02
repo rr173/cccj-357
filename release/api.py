@@ -17,11 +17,14 @@ by the service.
 from __future__ import annotations
 
 import os
+import threading
 from contextlib import asynccontextmanager
 from typing import Optional
 
+import httpx
+import anyio
 from fastapi import APIRouter, FastAPI, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
@@ -33,10 +36,20 @@ class EnvironmentBody(BaseModel):
     name: str
     instances: list[str] = Field(min_length=1)
     stable_version: str | None = None
+    # Minimum number of instances that must keep accepting new requests while
+    # a traffic-protected release drains/switches instances.  Omit/null keeps
+    # the original unprotected rolling behaviour.
+    min_serving: Optional[int] = Field(default=None, ge=1)
     # Package mode: select with mode='package' and name the initial stable
     # package either by digest (registered first) or inline with bytes.
     mode: str = "commit"
     initial_package: Optional[dict] = None
+
+
+class TrafficPolicyBody(BaseModel):
+    # null disables traffic protection and returns the environment to the
+    # original unprotected batch driver for future releases.
+    min_serving: Optional[int] = Field(default=None, ge=1)
 
 
 class ReleaseBody(BaseModel):
@@ -54,6 +67,20 @@ class PackageBody(BaseModel):
     commit: str
     sha256: str
     size: Optional[int] = None
+
+
+def _query_float(query: str, name: str, *, default: float) -> float:
+    """Extract one float query parameter from a raw query string."""
+    for part in query.split("&"):
+        if not part:
+            continue
+        key, _, value = part.partition("=")
+        if key == name:
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                return default
+    return default
 
 
 def build_router(engine: ReleaseEngine) -> APIRouter:
@@ -193,7 +220,8 @@ def build_router(engine: ReleaseEngine) -> APIRouter:
                         " package")
                 return engine.provision_package_environment(
                     body.name, body.instances,
-                    initial_package=body.initial_package)
+                    initial_package=body.initial_package,
+                    min_serving=body.min_serving)
             if body.mode != "commit":
                 raise ReleaseError(400, "bad_mode",
                                    f"unknown environment mode {body.mode!r}")
@@ -202,7 +230,16 @@ def build_router(engine: ReleaseEngine) -> APIRouter:
                     400, "stable_version_required",
                     "a stable_version is required in commit mode")
             return engine.provision_environment(
-                body.name, body.instances, body.stable_version)
+                body.name, body.instances, body.stable_version,
+                min_serving=body.min_serving)
+        except ReleaseError as exc:
+            raise handle(exc)
+
+    @router.put("/environments/{name}/traffic-policy")
+    def set_traffic_policy(name: str, body: TrafficPolicyBody) -> dict:
+        """Set or clear the minimum number of traffic-serving instances."""
+        try:
+            return engine.set_traffic_policy(name, body.min_serving)
         except ReleaseError as exc:
             raise handle(exc)
 
@@ -223,6 +260,97 @@ def build_router(engine: ReleaseEngine) -> APIRouter:
             return engine.instance_versions(name)
         except ReleaseError as exc:
             raise handle(exc)
+
+    # ------------------------------------------------------- traffic data plane
+    @router.get("/traffic/{name}")
+    def traffic_status(name: str) -> dict:
+        """Which instances are serving, draining or waiting to recover, the
+        configured minimum and an explicit explanation of any capacity wait."""
+        try:
+            return engine.traffic_status(name)
+        except ReleaseError as exc:
+            raise handle(exc)
+
+    @router.get("/traffic/{name}/biz")
+    async def traffic_biz(name: str, request: Request) -> JSONResponse:
+        """Unified HTTP entry for business traffic.
+
+        The service selects an instance that is currently accepting traffic
+        (durable orchestrator state plus a fresh agent gate observation) and
+        proxies the request to that *independent instance process*'s own
+        business server.  The instance response names the handling instance and
+        the version it ran.  A request rejected at an instance's drain gate
+        (``503 gate_closed``) is safely retried on another candidate because it
+        never reached the business handler; transport/process failures are
+        returned to the caller without hand-over (an in-flight request on a
+        dead instance is allowed to fail).  When no instance can serve, the
+        entry returns 503 with the capacity waiting explanation.
+        """
+        pinned = request.query_params.get("instance") or None
+        try:
+            selection = await anyio.to_thread.run_sync(
+                lambda: engine.traffic_candidates(name, pinned=pinned))
+        except ReleaseError as exc:
+            raise handle(exc)
+
+        query = request.url.query
+        delay = _query_float(query, "delay", default=0.0)
+        timeout = httpx.Timeout(connect=2.0, read=max(30.0, delay + 20.0),
+                                write=10.0, pool=5.0)
+        attempts = []
+        last_gate_closed = None
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            for target in selection["candidates"]:
+                url = f"http://{target['host']}:{target['port']}/biz"
+                try:
+                    upstream = await client.get(url, params=query)
+                except httpx.HTTPError as exc:
+                    # The instance process may have died while handling the
+                    # request.  Do NOT retry elsewhere: the request may already
+                    # be accepted and running there.
+                    raise HTTPException(
+                        status_code=502, detail={
+                            "code": "instance_request_failed",
+                            "message": f"business request to instance"
+                                       f" {target['instance']} failed: {exc}",
+                            "instance": target["instance"],
+                            "environment": name,
+                            "attempts": attempts + [{
+                                "instance": target["instance"],
+                                "error": type(exc).__name__}]})
+                attempts.append({"instance": target["instance"],
+                                 "status": upstream.status_code})
+                if upstream.status_code == 503 and \
+                        upstream.headers.get("x-traffic-gate") == "closed":
+                    last_gate_closed = target["instance"]
+                    continue
+                try:
+                    payload = upstream.json()
+                except ValueError:
+                    payload = {"ok": False, "code": "bad_instance_response",
+                               "body": upstream.text[:500]}
+                if isinstance(payload, dict):
+                    payload["gateway"] = {
+                        "service": "rolling-release",
+                        "entry": f"/release/traffic/{name}/biz",
+                        "environment": name,
+                        "selected_instance": target["instance"],
+                        "pinned": pinned,
+                        "attempts": attempts,
+                    }
+                return JSONResponse(status_code=upstream.status_code,
+                                     content=payload)
+        # Every candidate rejected at its drain gate between selection and
+        # forwarding: report explicit unavailability with the wait picture.
+        raise HTTPException(status_code=503, detail={
+            "code": "no_serving_instance",
+            "message": "every candidate closed its traffic gate before the"
+                       " request was admitted; the environment is draining or"
+                       " switching",
+            "environment": name,
+            "last_gate_closed_instance": last_gate_closed,
+            "traffic": selection.get("waiting"),
+        })
 
     @router.post("/releases", status_code=201)
     def start_release(body: ReleaseBody) -> dict:
@@ -287,15 +415,38 @@ def create_app(
         merge_queue_db=mq_db or None, state_dir=state_dir,
         heartbeat_timeout=heartbeat_timeout,
     )
+    pump_interval = float(os.environ.get("RL_PUMP_INTERVAL", "0.05"))
+    pump_stop = threading.Event()
+
+    def _pump_loop() -> None:
+        # The service drives its durable state machine autonomously so a release
+        # keeps draining/switching/rolling back even when no client polls.  The
+        # engine's own lock + pump re-entrancy guard make this safe alongside
+        # request-triggered pumps.
+        while not pump_stop.is_set():
+            try:
+                engine.pump()
+            except Exception:  # noqa: BLE001 - a pump failure must not kill the loop
+                import logging
+                logging.getLogger("release.pump").exception("engine pump failed")
+            pump_stop.wait(pump_interval)
 
     @asynccontextmanager
     async def lifespan(_app):
-        yield
-        engine.close()
+        pump_thread = threading.Thread(
+            target=_pump_loop, name="release-engine-pump", daemon=True)
+        pump_thread.start()
+        try:
+            yield
+        finally:
+            pump_stop.set()
+            pump_thread.join(timeout=3)
+            engine.close()
 
-    app = FastAPI(title="Batched rolling release", version="0.1.0",
+    app = FastAPI(title="Batched rolling release", version="0.2.0",
                   lifespan=lifespan)
     app.state.engine = engine
+    app.state.pump_stop = pump_stop
     app.state.supervisor = InstanceSupervisor(
         root, package_url=package_url or os.environ.get("RL_PACKAGE_URL"))
     app.include_router(build_router(engine), prefix="/release")

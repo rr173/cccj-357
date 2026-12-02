@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -65,7 +66,8 @@ class InstanceSupervisor:
             return existing
         log = open(os.path.join(d, "agent.log"), "a", encoding="utf-8")
         argv = [self.python, "-I", AGENT_SCRIPT, "--instance-dir", d,
-                "--poll", str(self.poll_interval)]
+                "--poll", str(self.poll_interval),
+                "--biz-host", "127.0.0.1", "--biz-port", "0"]
         if self.package_url:
             argv += ["--package-url", self.package_url]
         if self.fetch_chunk_delay:
@@ -76,6 +78,9 @@ class InstanceSupervisor:
             env={"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
                  "PYTHONPATH": str(Path(__file__).resolve().parent.parent),
                  "LC_ALL": "C", "LANG": "C"},
+            # Own process group so teardown can signal the whole agent (the
+            # embedded business server threads die with the process anyway).
+            start_new_session=True,
         )
         self._procs[key] = proc
         return proc
@@ -83,18 +88,31 @@ class InstanceSupervisor:
     def stop(self, environment: str, instance: str) -> None:
         proc = self._procs.get(f"{environment}/{instance}")
         if proc is not None and proc.poll() is None:
+            self._terminate(proc)
+
+    @staticmethod
+    def _terminate(proc: subprocess.Popen) -> None:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        except (ProcessLookupError, PermissionError, OSError):
             proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
             try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
                 proc.kill()
-                proc.wait(timeout=5)
+            proc.wait(timeout=5)
 
     def kill(self, environment: str, instance: str) -> None:
         """Simulate the instance process dying (no graceful shutdown)."""
         proc = self._procs.get(f"{environment}/{instance}")
         if proc is not None and proc.poll() is None:
-            proc.kill()
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                proc.kill()
             proc.wait(timeout=5)
 
     def is_alive(self, environment: str, instance: str) -> bool:

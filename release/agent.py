@@ -62,6 +62,15 @@ import urllib.request
 import uuid
 from pathlib import Path
 
+try:  # imported as part of the release package (tests)
+    from .bizserver import BusinessServer, TrafficGate
+except ImportError:  # executed directly as ``python -I .../release/agent.py``:
+    # isolated mode (-I) keeps the script directory off sys.path; add it so the
+    # sibling bizserver module (shipped with this service) is importable.
+    import sys as _sys
+    _sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from bizserver import BusinessServer, TrafficGate
+
 _CHUNK = 64 * 1024
 
 
@@ -82,7 +91,8 @@ class InstanceAgent:
     def __init__(self, root: str, *, poll_interval: float = 0.05,
                  package_url: str | None = None,
                  fetch_timeout: float = 30.0,
-                 fetch_chunk_delay: float = 0.0):
+                 fetch_chunk_delay: float = 0.0,
+                 biz_host: str = "127.0.0.1", biz_port: int | None = 0):
         self.root = os.path.abspath(root)
         self.cmds_dir = os.path.join(self.root, "commands")
         self.reports_dir = os.path.join(self.root, "reports")
@@ -101,12 +111,31 @@ class InstanceAgent:
         self.fetch_chunk_delay = fetch_chunk_delay
         self.running = True
         self.current = self._read_current()
+        # Every process boot gets a fresh fence identity.  Traffic gate
+        # commands carry the boot they were issued for; a restarted process
+        # refuses commands fenced to an older boot, so stale resume/health
+        # confirmations can never reopen traffic on a not-yet-ready instance.
+        self.boot_id = uuid.uuid4().hex
+        self._boot_started = time.time()
+        self.gate = TrafficGate()
+        self.biz_host = biz_host
+        # biz_port None disables the embedded business server (--once runs).
+        self.biz_port = biz_port
+        self.biz: BusinessServer | None = None
 
     def heartbeat(self) -> None:
+        snap = self.gate.snapshot()
         payload = {
             "pid": os.getpid(), "ts": time.time(),
+            "boot_id": self.boot_id, "boot_started_at": getattr(self, "_boot_started", time.time()),
             "version": self.current["version"], "epoch": self.current["epoch"],
+            "gate": snap["gate"], "in_flight": snap["in_flight"],
+            "gate_admitted": snap["total_admitted"],
+            "gate_rejected": snap["total_rejected"],
         }
+        if self.biz is not None:
+            payload["biz_port"] = self.biz.port
+            payload["biz_host"] = self.biz.host
         if self.current.get("digest"):
             payload["digest"] = self.current["digest"]
         _atomic_write_json(self.heartbeat_path, payload)
@@ -279,6 +308,10 @@ class InstanceAgent:
         to ``current.json``.
         """
         digest = cmd.get("target_digest")
+        # A version change never leaves the traffic gate open: even if a racing
+        # resume command was processed just before this one, the switch itself
+        # closes admission until the engine sends a fresh resume after health.
+        self.gate.close()
         delay = float(os.environ.get("RL_INSTANCE_DELAY", "0") or 0)
         if delay:
             time.sleep(delay)
@@ -341,6 +374,9 @@ class InstanceAgent:
 
     def _restore_version(self, cmd: dict) -> None:
         digest = cmd.get("target_digest")
+        # Rollback also keeps the gate closed until the baseline is effective
+        # and its post-restore health check passes and a fresh resume arrives.
+        self.gate.close()
         policy = self._health_policy()
         delay = float(policy.get("restore_delay") or 0.0)
         if delay:
@@ -362,6 +398,10 @@ class InstanceAgent:
                              detail=f"instance restored to {cmd['target']} with"
                                     f" verified local package {digest}",
                              version=cmd["target"], digest=digest)
+            # A rollback instance may take traffic again only after the
+            # pre-release version is actually effective AND this health check
+            # passes.  The engine waits for this health report before resume.
+            self._run_health_check(cmd)
             return
         self._write_current({
             "version": cmd["target"],
@@ -372,8 +412,50 @@ class InstanceAgent:
         self.emit_report(cmd, "restored", ok=True,
                          detail=f"instance restored to {cmd['target']}",
                          version=cmd["target"])
+        self._run_health_check(cmd)
+
+    def _apply_drain(self, cmd: dict) -> None:
+        """Stop admitting new business requests and wait for the requests that
+        were already accepted to finish on the version they started on."""
+        self.gate.close()
+        # Keep the heartbeat fresh while draining so observers see the closed
+        # gate and the exact in-flight count instead of a stale liveness file.
+        while self.gate.in_flight() > 0:
+            time.sleep(0.05)
+            self.heartbeat()
+        self.heartbeat()
+        snap = self.gate.snapshot()
+        self.emit_report(
+            cmd, "drained", ok=True,
+            detail=(f"gate closed; {snap['in_flight']} in-flight requests"
+                    " finished on the current version"),
+            version=self.current["version"], digest=self.current.get("digest"))
+
+    def _apply_resume(self, cmd: dict) -> None:
+        """Reopen the traffic gate after a fresh switch/restore + health pass."""
+        self.gate.open()
+        self.heartbeat()
+        self.emit_report(cmd, "resumed", ok=True,
+                         detail="traffic gate opened; instance accepts new"
+                                 " requests on the effective version",
+                         version=self.current["version"],
+                         digest=self.current.get("digest"))
 
     def apply(self, cmd: dict) -> None:
+        # Boot fencing for traffic-gate commands: a drain/resume issued for an
+        # older process boot must never drive the gate of the restarted process.
+        # The engine re-issues a fresh fenced command after observing the new
+        # boot; the stale report is recorded and never opens traffic here.
+        fence_boot = cmd.get("boot_id")
+        if cmd["kind"] in ("drain", "resume") and fence_boot \
+                and fence_boot != self.boot_id:
+            self.emit_report(
+                cmd, "stale", ok=False,
+                detail=(f"gate command fenced to boot {str(fence_boot)[:8]} but"
+                        f" this process is boot {self.boot_id[:8]}; refusing"),
+                version=self.current["version"],
+                digest=self.current.get("digest"))
+            return
         epoch = int(cmd["epoch"])
         if epoch <= int(self.current["epoch"]):
             # An old/late command.  Never apply it; tell the service it is stale
@@ -390,6 +472,14 @@ class InstanceAgent:
                 self._run_health_check(cmd)
         elif cmd["kind"] == "restore":
             self._restore_version(cmd)
+        elif cmd["kind"] == "recheck":
+            # Fresh health check after a process restart; the gate stays closed
+            # and the engine sends a new resume only after this reports ok.
+            self._run_health_check(cmd)
+        elif cmd["kind"] == "drain":
+            self._apply_drain(cmd)
+        elif cmd["kind"] == "resume":
+            self._apply_resume(cmd)
         else:
             self.emit_report(cmd, "stale", ok=False,
                              detail=f"unknown command kind {cmd['kind']!r}")
@@ -431,6 +521,27 @@ class InstanceAgent:
         return False
 
     # ------------------------------------------------------------- main loop
+    def start_business_server(self) -> None:
+        if self.biz is not None or self.biz_port is None:
+            return
+        self.biz = BusinessServer(
+            instance=os.path.basename(os.path.abspath(self.root)),
+            root=self.root, boot_id=self.boot_id, gate=self.gate,
+            version_provider=lambda: self.current,
+            host=self.biz_host, port=int(self.biz_port)).start()
+        # A pristine bootstrap (the environment was just provisioned and this
+        # process has never applied a version command) serves immediately.
+        # Every later boot (current.json carries an applied token) starts with
+        # the gate closed and must wait for a fresh fenced resume command.
+        if not self.current.get("token"):
+            self.gate.open()
+        self.heartbeat()
+
+    def stop_business_server(self) -> None:
+        if self.biz is not None:
+            self.biz.stop()
+            self.biz = None
+
     def step(self) -> bool:
         for cmd in self._list_commands():
             self.apply(cmd)
@@ -438,6 +549,7 @@ class InstanceAgent:
         return self.running
 
     def run_forever(self) -> None:
+        self.start_business_server()
         self.reconcile()
         while self.running:
             self.step()
@@ -462,13 +574,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fetch-timeout", type=float, default=30.0)
     parser.add_argument("--fetch-chunk-delay", type=float, default=0.0,
                         help="seconds to sleep between download chunks")
+    parser.add_argument("--biz-host", default="127.0.0.1",
+                        help="loopback host for the embedded business server")
+    parser.add_argument("--biz-port", type=int, default=0,
+                        help="port for the embedded business server (0 = ephemeral)")
+    parser.add_argument("--no-biz", action="store_true",
+                        help="do not start the embedded business HTTP server")
     parser.add_argument("--once", action="store_true",
                         help="process pending commands once and exit")
     args = parser.parse_args(argv)
     agent = InstanceAgent(args.instance_dir, poll_interval=args.poll,
                           package_url=args.package_url,
                           fetch_timeout=args.fetch_timeout,
-                          fetch_chunk_delay=args.fetch_chunk_delay)
+                          fetch_chunk_delay=args.fetch_chunk_delay,
+                          biz_host=args.biz_host,
+                          biz_port=None if args.no_biz else args.biz_port)
     if args.once:
         agent.run_once()
     else:

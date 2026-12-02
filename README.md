@@ -126,21 +126,25 @@ merge_queue/
   api.py         FastAPI 应用
   demo_repo.py   临时真实仓库构造器（含预设 test_cmd）
 release/                    分批发布（在合并队列之上）
-  db.py          发布 SQLite 模式（environments, releases, instance_tasks, reports, instance_versions, events）
-  engine.py      发布编排：批次门控、回滚、幂等键、崩溃恢复、查询
-  agent.py       独立服务实例进程（真实切换版本、健康检查、回报、重启读回）
-  supervisor.py  实例进程监管（启动/kill/重启、心跳）
-  api.py         发布 FastAPI 路由（/release/...）
-  harness.py     测试/演示用装配
+  db.py          发布 SQLite 模式（environments, releases, instance_tasks, reports, instance_versions, instance_traffic, packages, events）
+  engine.py      发布编排：批次门控、流量保护（min_serving 容量下限/排空/恢复）、回滚、幂等键、崩溃恢复、查询、统一入口选路
+  agent.py       独立服务实例进程（真实切换版本、健康检查、回报、重启读回、drain/resume/recheck 闸门命令）
+  bizserver.py   实例进程内嵌的本地业务 HTTP 服务（可控耗时请求 + 原子 admit/drain 闸门）
+  supervisor.py  实例进程监管（启动/kill/重启、进程组、心跳）
+  api.py         发布 FastAPI 路由（/release/... 管理 API + /release/traffic/... 统一业务入口 + 后台 pump）
+  harness.py     测试/演示用装配（真实 HTTP API、流量辅助）
 tests/
   test_demo.py   冲突、撤回重测、同树复用、外部推进、中断恢复、迟到结果、身份校验等
   test_api.py    合并队列 HTTP 层
 tests_release/
   test_engine.py 批次门控、失联+不健康回滚、迟到切换拒绝、幂等键、取消、服务/进程重启恢复等
   test_api.py    发布 HTTP 层
+  test_packages.py 包托管/流式上传下载/包模式发布与回滚
+  test_traffic.py 流量保护并发测试：跨边界慢请求、容量下限等待、503、取消后排空回退、重启栅栏
 examples/
   demo.py          合并队列分场景演示（真实 Git，打印每一步状态）
   release_demo.py  分批发布演示（批次门控 + 失联/不健康恢复）
+  traffic_release_demo.py 流量保护演示（跨排空边界慢请求 + 取消后候选先排空再回退）
 ```
 
 ---
@@ -217,14 +221,88 @@ python3 -m pip install -r requirements.txt
 # 分批发布端到端演示（真实 Git + 真实实例进程，打印每一步）
 python3 examples/release_demo.py
 
-# 全部测试（合并队列 17 + 分批发布 19）
+# 带流量保护的发布演示（统一 HTTP 入口 + 跨排空边界慢请求 + 取消回退）
+python3 examples/traffic_release_demo.py
+
+# 全部测试（合并队列 + 分批发布 + 流量保护并发测试）
 python3 -m pytest -q
+
+# 只跑流量保护并发测试
+python3 -m pytest tests_release/test_traffic.py -q
 
 # 启动发布 API（与合并队列 API 并列，共用同一 Git 仓库与队列数据库）
 RL_REPO=/path/to/repo RL_DB=/path/rl.sqlite3 \
 RL_INSTANCES_ROOT=/path/to/instances MQ_DB=/path/to/repo/.mq.sqlite3 \
 python3 -m uvicorn release.api:app_factory --factory --port 8769
 ```
+
+## 带流量保护的发布（Traffic-Protected Release）
+
+在普通分批发布之上，`release/` 还提供**带最低接流量实例数（`min_serving`）的流量保护发布**，并新增一个统一 HTTP 入口，让业务请求真正落到独立的实例进程上处理。未设置 `min_serving` 的环境行为与上面的原流程完全一致。
+
+### 数据面：统一入口 + 独立实例业务进程
+
+- 每个实例进程（`release/agent.py`，仍由 `release/supervisor.py` 监管）除邮箱循环外，还在本机回环端口运行一个**纯标准库的多线程业务 HTTP 服务**（`release/bizserver.py`）：
+  - `GET /biz?delay=<秒>&request_id=<id>&instance=<id>` 是可控耗时的本地业务请求；响应体直接给出处理它的 `instance`、请求被受理时锁定的 `version`（以及 `pid`、`boot_id`、耗时、请求 id）。
+  - `GET /__traffic` 返回该实例闸门状态（`gate=open|closed`）、在途请求数与累计受理/拒绝计数；`GET /__requests` 与 `<instance>/requests/<request_id>.json` 留存每个请求的起止事实。
+  - 闸门 `TrafficGate` 的 `admit()` 与 `close()` 共用同一把条件锁：受理与停接并发时，一个请求要么被计入在途（闸门开），要么收到 `503 gate_closed` 且**从未进入业务处理**——每个请求只落在边界一边。业务处理器在受理瞬间捕获版本，之后即使切换发生，慢请求仍在原版本上跑完。
+- 发布服务新增统一入口 `GET /release/traffic/{environment}/biz`（查询参数原样转发，`instance=<id>` 可钉选实例，主要用于演示/测试）：
+  - 引擎依据**持久化的 `instance_traffic` 状态 + 新鲜心跳里的闸门观测 + `biz-endpoint.json`** 选择当前确实能接新请求的实例（优先在途最少、轮询平局），再用 httpx 反代到该实例的 `/biz`；响应附加 `gateway` 路由元数据。
+  - 仅当实例在受理竞态中明确回 `503 gate_closed`（说明请求未被处理）时才换下一候选；连接失败/进程退出/5xx **不自动转交**（实例进程退出时允许它正在处理的请求失败，符合要求）。
+  - 没有任何可接流量实例时返回 `503 no_serving_instance`（钉选实例不可用时为 `503 pinned_instance_not_serving`），`detail.traffic.waiting` 说明正在等什么。
+  - 未启用流量保护的环境调用该入口返回 `409 traffic_protection_disabled`，原 `/release/...` 管理入口与原批次驱动不变。
+- API 进程的 lifespan 启动一个后台 pump 线程（`RL_PUMP_INTERVAL`，默认 0.05s），即使没有客户端轮询，发布也会持续推进、排空、切换与回退；请求触发的 pump 与它共用引擎锁和重入保护。
+
+### 容量下限与排空顺序
+
+- 建环境时可带 `min_serving`（`POST /release/environments`），或随时 `PUT /release/environments/{name}/traffic-policy` 设置/清除（`{"min_serving": 3}` / `{"min_serving": null}`）。发起发布时该值**快照进 releases 行**，在途发布不受后续改策略影响。校验 `1 <= min_serving <= 实例数`。
+- 受保护发布为每个实例走一条幂等流水线：`serving → drain → drained → switch(+本次健康检查) → resume → serving(候选)`。
+  1. **切换前先停接新请求**：引擎创建 `drain` 命令（带当前进程 `boot_id` 栅栏）；agent 原子关闭闸门并等待所有已受理请求结束（排空期间持续写心跳），然后回 `drained`。
+  2. 容量检查以“持久化流量行状态 + 新鲜闸门观测”为台账：发出 drain 的同一 pump 内立即把该实例记为 `draining`，因此同一批里连续放行两个 drain 也不会重复使用同一份余量。`当前可服务数 - 1 < min_serving` 时**不发命令、原地等待**，查询的 `waiting` 给出 `capacity_headroom`（`min_serving/serving_now/would_leave/message`）以及各实例 `instance_busy` 原因。
+  3. 只有 drain 完成才发 `switch`；候选装好且**本次切换后的健康检查通过**（task `healthy`）后才发 `resume`；agent 打开闸门并回 `resumed`，引擎才把流量行置回 `serving` 并记录开放闸门的 `gate_boot_id`。
+- **同一批可以分次腾出实例**：驱动每轮只推进当前批次的成员，容量不足的成员留在 `serving` 等待，已有实例走完“切换+健康+恢复接流量”后余量回来再放行下一个；**下一批仍须等整批全部 healthy+resumed**（与原批次门控一致）。
+- 实例失联（心跳超时/进程被杀）不计入可服务数；若因此没有余量就等待，恢复后继续。
+
+### 失败、取消与回退
+
+- 候选切换出现 `unhealthy/failed`、重启后复检 `recheck` 不健康，或发布被取消：立即把 release 置 `traffic_phase=rollback`，停止一切新的候选切换。
+- 回退对**所有实际收到过命令的实例**执行同一条 `drain → restore(基线) → 恢复后健康检查 → resume` 流水线，并遵守同一个 `min_serving` 下限：
+  - 已经暂停接流量的实例（处于 draining/drained/switching 等）直接 restore，**不额外占用一份容量**；
+  - 已在候选上接流量的实例（含 resume 已发但回报未收的竞态）先 drain；
+  - restore 后 agent 也会跑一次针对基线的健康检查（`health` 报告），只有 `healthy` 后才发新的 resume；基线健康失败会按冷却重发 restore，绝不在不健康时重新接流量。
+  - 发布在所有受影响实例都回到 `serving`（基线生效+健康通过+新 resume 确认）后才以 `failed/cancelled` 结束；稳定版本始终不移动。
+- 取消后“已经接过候选流量”的实例：其在途慢请求在候选版本上跨过回退排空边界并返回候选版本，之后才排空、回退。
+
+### 重启与栅栏
+
+- 流量状态（`instance_traffic`）、任务、报告、命令文件全部持久化；发布服务重启后从 SQLite + 邮箱重新驱动，未完成的 drain（任务仍 `pending`、流量行 `draining`）不会被当成结束。
+- 每个实例进程启动生成新的 `boot_id`；业务闸门**进程启动时一律关闭**，只有 pristine 引导（从未应用过版本命令的新环境）首次启动会自行打开。`drain/resume` 命令携带引擎观测到的 `boot_id`，重启后的进程拒绝发给旧 boot 的闸门命令（回 `stale`），引擎据此补发带新栅栏的命令。
+- 已 `serving` 的实例若心跳里的 `boot_id` 与 `gate_boot_id` 不一致（进程重启过），引擎自动发起 `recheck` 健康命令，通过后再发**新的** fenced `resume`；旧的健康结果/接流量确认/切换指令都不能让重启后尚未就绪的实例重新接流量。失联实例不出现在候选列表，查询中明确区分 `serving / draining / rechecking / switching / resuming / rollback_draining / restoring / restore_resuming / blocked / starting / unavailable`。
+
+### 流量保护 API
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `POST` | `/release/environments` | 建环境，可选 `min_serving` |
+| `PUT` | `/release/environments/{name}/traffic-policy` | 设置/更改/清除 `min_serving` |
+| `GET` | `/release/traffic/{name}` | 容量策略、`serving_count/headroom/can_drain_one`、逐实例流量状态与 `waiting` 解释 |
+| `GET` | `/release/traffic/{name}/biz` | **统一业务入口**：反代到可服务实例的 `/biz`，响应确认实例与版本；无可用实例返回 503 |
+
+### 复跑演示与并发测试
+
+```bash
+# 端到端演示：慢请求跨过停接边界仍在原版本完成；
+# 取消后已接过候选流量的实例先排空（慢请求在候选上完成）再回退。
+python3 examples/traffic_release_demo.py
+
+# 新增的本地并发/恢复测试（真实进程 + 真实 loopback HTTP）
+python3 -m pytest tests_release/test_traffic.py -q
+
+# 全量测试
+python3 -m pytest -q
+```
+
+`tests_release/test_traffic.py`（12 个测试）覆盖：闸门 admit/close 线性化压力、慢请求跨前向排空边界返回基线并核对完成时间早于切换任务、容量下限因失联实例等待并在恢复后放行、全部实例失联时统一入口 503、实例处理请求时进程退出返回 502 且不转交另一实例、排空闸门并发突发全部 `gate_closed`、取消后候选排空+回退+排序证据（重复复跑稳定）、候选不健康时同样排空回退到基线、发布服务在 drain 中途重启不把未完成排空当结束、实例+服务重启后 recheck→fenced resume 才恢复流量、无活跃发布时的稳态重启恢复、未启用策略时入口 409 且原发布流程照旧。
 
 ## 设计取舍说明
 

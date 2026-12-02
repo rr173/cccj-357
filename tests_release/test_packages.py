@@ -295,8 +295,14 @@ def endpoint(tmp_path):
         initial_package={"digest": d_stable, "commit": stable,
                          "bytes": data_stable},
         default_check_delay=0.2)
-    yield {"harness": harness, "repo": repo, "stable": stable,
-           "d_stable": d_stable, "data_stable": data_stable}
+    try:
+        yield {"harness": harness, "repo": repo, "stable": stable,
+               "d_stable": d_stable, "data_stable": data_stable}
+    finally:
+        # The fixture owns real API server threads and independent agent
+        # processes; release them so later tests are not slowed by leaked
+        # processes or pump threads.
+        harness.close()
 
 
 def candidate(repo, tmp_path) -> tuple[str, bytes, str]:

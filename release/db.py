@@ -29,6 +29,10 @@ CREATE TABLE IF NOT EXISTS environments (
     stable_version TEXT NOT NULL,   -- fixed at creation; only a fully passed release can move it
     instances_json TEXT NOT NULL,   -- JSON list of fixed instance ids
     root_dir       TEXT NOT NULL,   -- directory holding one subdirectory per instance
+    -- Traffic protection: minimum number of instances that must keep accepting
+    -- new requests while a release drains/switches instances.  NULL means the
+    -- environment keeps the legacy (unprotected) rolling behaviour.
+    min_serving    INTEGER,
     created_at     REAL NOT NULL,
     updated_at     REAL NOT NULL
 );
@@ -52,13 +56,19 @@ CREATE TABLE IF NOT EXISTS releases (
     mode            TEXT NOT NULL DEFAULT 'commit',  -- commit|package
     candidate_digest TEXT,
     baseline_digest  TEXT,
+    -- Traffic-protected release: the environment's minimum serving count
+    -- snapshotted at start (NULL = legacy unprotected release).
+    min_serving     INTEGER,
+    -- forward = draining/switching batches toward the candidate;
+    -- rollback = draining/restoring affected instances to the baseline.
+    traffic_phase   TEXT NOT NULL DEFAULT 'forward',
     created_at    REAL NOT NULL,
     updated_at    REAL NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS instance_tasks (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    release_id  INTEGER NOT NULL,
+    release_id  INTEGER,   -- NULL for steady-state traffic-recovery tasks
     environment TEXT NOT NULL,
     instance    TEXT NOT NULL,
     epoch       INTEGER NOT NULL,   -- per (environment, instance) monotonic command number
@@ -169,7 +179,45 @@ CREATE INDEX IF NOT EXISTS idx_tasks_instance ON instance_tasks(environment, ins
 CREATE INDEX IF NOT EXISTS idx_releases_env ON releases(environment, state);
 CREATE INDEX IF NOT EXISTS idx_reports_pending ON reports(applied, id);
 CREATE INDEX IF NOT EXISTS idx_package_leases_digest ON package_leases(digest);
+
+-- Per-instance traffic-gate state for traffic-protected releases.  This is the
+-- orchestrator's durable view of who may receive new business requests; the
+-- agent's heartbeat/biz endpoint is the live observation.  State vocabulary:
+--   starting            agent boot observed but gate not yet open
+--   serving             gate open (confirmed by resume / pristine bootstrap)
+--   draining            drain command issued; gate closing / in-flight finishing
+--   drained             drain confirmed, switch/restore may proceed
+--   switching           candidate switch issued, awaiting switch+health
+--   resuming            candidate healthy; resume command issued
+--   rollback_draining   rollback drain issued for a candidate-serving instance
+--   restoring           baseline restore issued, awaiting restored+health
+--   restore_resuming    baseline healthy; resume command issued
+--   blocked             waiting for capacity / contact / recovery (reason says why)
+CREATE TABLE IF NOT EXISTS instance_traffic (
+    environment   TEXT NOT NULL,
+    instance      TEXT NOT NULL,
+    release_id    INTEGER,
+    state         TEXT NOT NULL,
+    reason        TEXT,
+    gate_observed TEXT,           -- last gate value read from heartbeat: open|closed
+    gate_boot_id  TEXT,           -- agent boot whose gate is currently open/confirmed
+    in_flight     INTEGER NOT NULL DEFAULT 0,
+    boot_id       TEXT,            -- last observed agent boot
+    updated_at    REAL NOT NULL,
+    PRIMARY KEY (environment, instance)
+);
+
+CREATE INDEX IF NOT EXISTS idx_traffic_env ON instance_traffic(environment, state);
 """
+
+# Columns added after the initial schema existed; applied idempotently to
+# databases created by older versions.
+_MIGRATIONS = [
+    ("environments", "min_serving", "INTEGER"),
+    ("releases", "min_serving", "INTEGER"),
+    ("releases", "traffic_phase", "TEXT NOT NULL DEFAULT 'forward'"),
+    ("instance_traffic", "gate_boot_id", "TEXT"),
+]
 
 ACTIVE_RELEASE_STATES = ("pending", "running")
 TERMINAL_RELEASE_STATES = ("succeeded", "failed", "cancelled")
@@ -182,7 +230,18 @@ class ReleaseDb:
         self._conn = sqlite3.connect(self.path, check_same_thread=False, timeout=30)
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(SCHEMA)
+        self._migrate()
         self._conn.commit()
+
+    def _migrate(self) -> None:
+        existing = {
+            table: {r[1] for r in self._conn.execute(f"PRAGMA table_info({table})")}
+            for table in ("environments", "releases", "instance_traffic")
+        }
+        for table, column, declaration in _MIGRATIONS:
+            if column not in existing.get(table, set()):
+                self._conn.execute(
+                    f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
 
     @contextmanager
     def tx(self):
@@ -204,7 +263,10 @@ class ReleaseDb:
 
     def close(self) -> None:
         with self._lock:
-            self._conn.close()
+            try:
+                self._conn.close()
+            except sqlite3.Error:
+                pass
 
 
 def now() -> float:
